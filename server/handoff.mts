@@ -190,24 +190,34 @@ export const MESSAGE_DELIMITER = '"""';
 
 /**
  * A message a Bot proposes for another Bot, or the user's edit of it, as it will be stored and sent:
- * plain text with only \n for line breaks, no format characters (BiDi controls, zero-width
- * characters, the BOM, Unicode tags) and no other control characters, at most one empty line in a
- * row, trimmed. Empty, longer than MESSAGE_LIMIT code points, or holding a line that is only the
- * delimiter is refused, never cut.
+ * plain text with only \n for line breaks, a tab turned into one space, no format characters (BiDi
+ * controls, zero-width characters, the BOM, Unicode tags), no other invisible (default-ignorable)
+ * characters such as variation selectors or fillers, no other control characters, at most one
+ * empty line in a row, trimmed. Empty, longer than MESSAGE_LIMIT code points, or holding a line
+ * that imitates the gateway's own lines (the delimiter, the source conversation, the link, the
+ * sender) is refused, never cut.
+ * web/src/lib/handoffMessage.ts is an exact port, so the card sends what this would store; a test
+ * holds the two to the same answers.
  */
 export function normalizeHandoffMessage(input: unknown): string {
   if (typeof input !== "string") throw failure("message must be a string.");
   const text = input
     .replace(/\r\n?/gu, "\n")
     .replace(/[\p{Zl}\p{Zp}]/gu, "\n")
-    .replace(/\p{Cf}/gu, "")
+    .replace(/\t/gu, " ")
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
     .replace(/[^\P{Cc}\n]/gu, "")
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
   if (!text) throw failure("message must not be empty.");
   const length = [...text].length;
   if (length > MESSAGE_LIMIT) throw failure(`message is ${length} characters long; the limit is ${MESSAGE_LIMIT}. Shorten it.`);
-  if (/^[^\S\n]*"""[^\S\n]*$/mu.test(text)) throw failure(`message must not have a line that is only ${MESSAGE_DELIMITER}.`);
+  for (const line of text.split("\n").map((one) => one.trim())) {
+    if (line === MESSAGE_DELIMITER) throw failure(`message must not have a line that is only ${MESSAGE_DELIMITER}.`);
+    if (/^source conversation:/iu.test(line)) throw failure('message must not have a line that starts with "Source conversation:"; Threebot writes that line itself.');
+    if (/^link:/iu.test(line)) throw failure('message must not have a line that starts with "Link:"; Threebot writes the link\'s line itself, from the url field.');
+    if (/^from the bot "/iu.test(line)) throw failure('message must not have a line that starts with \'From the Bot "\'; Threebot writes that line itself.');
+  }
   return text;
 }
 
