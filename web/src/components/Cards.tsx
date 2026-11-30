@@ -14,6 +14,7 @@ import type { Bot } from "../lib/types";
 import { approvalDecision, approvalOptions, questionAnswers, requestQuestions, requestStatus, secretLink, secretStatus, type ApprovalDecision, type QuestionAnswers } from "../lib/runtimeRequests";
 import { finishQuestionDraft, questionDraft } from "../lib/questionDrafts";
 import { HANDOFF_MESSAGE_LIMIT, handoffApi, handoffBotName, handoffBotRuns, handoffMessageLength, handoffRunsAs, handoffRunsIn, handoffStatusLabel, handoffUrlWarning, type HandoffProposal } from "../lib/handoffs";
+import { cleanHandoffMessage, handoffMessageProblem } from "../lib/handoffMessage";
 import { withBotPageCsp } from "../lib/botPageCsp";
 import "./RequestCards.css";
 import "./AutomatedCard.css";
@@ -378,8 +379,13 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
   /** The user's edit of a message; null until they type, so a refresh never overwrites it. */
   const [draft, setDraft] = useState<string | null>(null);
   const text = draft ?? proposal?.message ?? "";
-  const length = handoffMessageLength(text);
-  const textInvalid = isMessage && pending && (!text.trim() || length > HANDOFF_MESSAGE_LIMIT);
+  // The text as the gateway would store it: what is counted, checked and, once the box holds it, sent.
+  const cleaned = cleanHandoffMessage(text);
+  const length = handoffMessageLength(cleaned);
+  const problem = isMessage && pending ? handoffMessageProblem(cleaned) : null;
+  const textInvalid = problem !== null;
+  /** Said when Approve cleaned the box instead of sending it. */
+  const [cleanedNotice, setCleanedNotice] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   // The box grows with the message: it is never collapsed or clipped.
   useLayoutEffect(() => {
@@ -405,12 +411,20 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
   const act = async (action: "approve" | "reject" | "fail") => {
     if (!open || (action === "reject" && !pending) || (action === "fail" && !launching) || locked.current) return;
     if (action === "approve" && textInvalid) return;
+    // Nothing is sent that the user has not seen: a box the gateway would change is cleaned first,
+    // and the user checks it and approves again.
+    if (action === "approve" && isMessage && pending && cleaned !== text) {
+      setDraft(cleaned);
+      setCleanedNotice(true);
+      return;
+    }
+    setCleanedNotice(false);
     locked.current = true;
     setBusy(action);
     setError(null);
     try {
       // Only a waiting message's edit is sent; a retry re-sends what the gateway stored.
-      const edit = action === "approve" && isMessage && pending && draft !== null && draft !== proposal?.message ? draft : undefined;
+      const edit = action === "approve" && isMessage && pending && cleaned !== proposal?.message ? cleaned : undefined;
       setProposal(await (action === "approve" ? handoffApi.approve(bot.slug, entry.proposalId, edit) : handoffApi[action](bot.slug, entry.proposalId)));
     } catch (cause) {
       // The gateway's own words (a refused launch, an answer given elsewhere), never a raw transport error.
@@ -468,11 +482,13 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
               rows={Math.max(3, text.split("\n").length)}
               value={text}
               disabled={busy !== null}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => { setDraft(event.target.value); setCleanedNotice(false); }}
             />
             {proposal.frame && <pre className="handoff-frame-after text-muted whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.frame.after}</pre>}
           </div>
           <div className={clsx("handoff-message-count mt-1 text-[12px]", length > HANDOFF_MESSAGE_LIMIT ? "text-danger" : "text-muted")}>{length} / {HANDOFF_MESSAGE_LIMIT}</div>
+          {problem && <div className="handoff-message-problem mt-1 text-[12.5px] text-danger">This message can't be sent: {problem}</div>}
+          {cleanedNotice && <div className="handoff-message-cleaned mt-1 text-[12.5px] text-danger">The message was cleaned the way Threebot sends it (invisible characters removed, tabs turned into spaces, extra blank lines and outer spaces dropped). Check it and approve again.</div>}
         </> : <>
           <div className="mt-2.5 text-[12.5px] text-muted">{toBot ? `${botName}'s chat receives exactly this message:` : "The thread starts with exactly this message:"}</div>
           <pre className="mt-1 rounded-lg bg-active px-3 py-2 font-mono text-[12px] whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.prompt}</pre>

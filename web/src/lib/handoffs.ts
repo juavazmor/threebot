@@ -1,5 +1,6 @@
 import { apiRequest } from "./api";
 import { resultObject } from "./botMessages";
+export { HANDOFF_MESSAGE_LIMIT } from "./handoffMessage";
 
 // A handoff proposal: a Bot asks, with a card in its chat, to pass a link on: to a coding thread for
 // one of the user's projects, or to another Bot's chat. The gateway keeps the proposal; the chat
@@ -115,8 +116,7 @@ export function handoffUrlWarning(url: string): string | null {
   return `Check the link before approving: it ${parts.join(" and ")}, which can carry text the thread will read.`;
 }
 
-/** The gateway's limit for a message to another Bot, counted in code points, as the gateway counts it. */
-export const HANDOFF_MESSAGE_LIMIT = 800;
+/** A message's length in code points, as the gateway counts it against HANDOFF_MESSAGE_LIMIT. */
 export const handoffMessageLength = (text: string) => [...text].length;
 
 /** A Bot target's name as stored, else its slug. */
