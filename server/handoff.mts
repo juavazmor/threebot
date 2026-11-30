@@ -1,7 +1,8 @@
 // Handoff proposals: a Bot that reads untrusted content (web pages, pasted links) proposes passing a
 // link on, either to a coding project or to another Bot; the user approves the exact text on a card
 // in the Bot's chat, and only then does the gateway act itself. The Bot never holds a tool that
-// launches or messages threads; it fills closed fields and gets back "waiting for the user".
+// launches or messages threads; it fills closed fields (plus, for a Bot target, a short message the
+// user reads in full and may edit) and gets back "waiting for the user".
 //   - who may propose where: handoff-allowlist.json in .botapp, which no Bot's settings let it write;
 //     its targets are resolved again when the tool is listed, when a Bot proposes and at approval;
 //   - what is sent: a fixed template, rendered once and stored; approving sends that stored text;
