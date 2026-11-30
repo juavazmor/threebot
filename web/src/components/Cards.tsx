@@ -387,13 +387,31 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
   /** Said when Approve cleaned the box instead of sending it. */
   const [cleanedNotice, setCleanedNotice] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
-  // The box grows with the message: it is never collapsed or clipped.
-  useLayoutEffect(() => {
+  // The box grows with the message, measured again when the text changes and when the box gets
+  // narrower or wider (the lines wrap differently). Overflow scrolls, so should a measure ever come
+  // out short, the rest of the message is still reachable.
+  const fitEditor = useCallback(() => {
     const element = editor.current;
     if (!element) return;
     element.style.height = "auto";
     element.style.height = `${element.scrollHeight}px`;
-  }, [text, pending]);
+  }, []);
+  useLayoutEffect(fitEditor, [text, pending, fitEditor]);
+  const editable = isMessage && pending;
+  useEffect(() => {
+    const element = editor.current;
+    if (!editable || !element || typeof ResizeObserver === "undefined") return;
+    let width = element.clientWidth;
+    // Only a change of width: the height this sets is a resize too, and must not loop.
+    const observer = new ResizeObserver((entries) => {
+      const next = entries.at(-1)?.contentRect.width ?? element.clientWidth;
+      if (next === width) return;
+      width = next;
+      fitEditor();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [editable, fitEditor]);
   const targetBot = useApp((state) => toBot && proposal?.targetBotSlug ? state.bots[proposal.targetBotSlug] : undefined);
 
   // Another device may answer the card, and T3 may confirm a launch, so an open one is read again every few seconds.
@@ -483,7 +501,7 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
             <textarea
               ref={editor}
               aria-label={`Message to ${botName}`}
-              className="handoff-message block w-full resize-none overflow-hidden rounded-md bg-card px-2 py-1.5 font-mono text-[12px] whitespace-pre-wrap outline-none"
+              className="handoff-message block w-full resize-none overflow-y-auto rounded-md bg-card px-2 py-1.5 font-mono text-[12px] whitespace-pre-wrap outline-none"
               rows={Math.max(3, text.split("\n").length)}
               value={text}
               disabled={busy !== null}

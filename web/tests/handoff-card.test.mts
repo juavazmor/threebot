@@ -323,7 +323,7 @@ const type = async (value: string) => {
   await act(async () => { setter.call(element, value); element.dispatchEvent(new window.Event("input", { bubbles: true })); });
 };
 
-test("a waiting message to another Bot shows the fixed lines around an editable box with the whole message and its length", async () => {
+test("a waiting message to another Bot shows the fixed lines around an editable box holding the whole message, with at least a row per line, overflow that scrolls, and its length", async () => {
   answer = () => ({ status: 200, body: storedMessage() });
   await render();
   assert.match(host.textContent, /Message to a Bot/);
@@ -336,10 +336,11 @@ test("a waiting message to another Bot shows the fixed lines around an editable 
   assert.equal(host.querySelector("a"), null);
   assert.equal(host.querySelector(".handoff-frame-before").textContent, FRAME.before);
   assert.equal(host.querySelector(".handoff-frame-after").textContent, FRAME.after);
-  // The whole message, in a box that is never clipped or collapsed.
+  // The whole message, with a row per line at least; what does not fit scrolls, it is never hidden.
   assert.equal(textarea().value, LONG_MESSAGE);
   assert.ok(Number(textarea().getAttribute("rows")) >= 14);
-  assert.doesNotMatch(textarea().className, /max-h|overflow-auto|overflow-y|truncate|line-clamp/);
+  assert.doesNotMatch(textarea().className, /max-h|overflow-hidden|overflow-clip|truncate|line-clamp/);
+  assert.match(textarea().className, /overflow-y-auto/);
   assert.equal(host.querySelector(".handoff-message-count").textContent, `${[...LONG_MESSAGE].length} / 800`);
   assert.equal(button("Approve").disabled, false);
   // Not shown as a fixed message as well.
@@ -469,4 +470,37 @@ test("Approve sends the revision the card shows, and when the message changed el
   answer = () => ({ status: 200, body: storedMessage("Edited elsewhere", { revision: 2, status: "launched", launchedThreadId: "thread-writer", sentToThreadId: "thread-writer" }) });
   await click(button("Approve"));
   assert.deepEqual(posted[1], { revision: 2 });
+});
+
+test("the message box is measured again when its width changes, and not when only its height does", async () => {
+  const observers: { callback: (entries: unknown[]) => void; targets: unknown[]; disconnected: boolean }[] = [];
+  globalThis.ResizeObserver = class {
+    record: (typeof observers)[number];
+    constructor(callback: (entries: unknown[]) => void) { this.record = { callback, targets: [], disconnected: false }; observers.push(this.record); }
+    observe(target: unknown) { this.record.targets.push(target); }
+    unobserve() {}
+    disconnect() { this.record.disconnected = true; }
+  } as unknown as typeof ResizeObserver;
+  try {
+    answer = () => ({ status: 200, body: storedMessage("Short") });
+    await render();
+    const box = textarea();
+    const observer = observers.find((one) => one.targets.includes(box) && !one.disconnected);
+    assert.ok(observer, "the box is observed");
+    const resize = async (width: number) => act(async () => observer.callback([{ target: box, contentRect: { width, height: 40 } }]));
+    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => 321 });
+    box.style.height = "40px";
+    await resize(300);
+    assert.equal(box.style.height, "321px");
+    // The same width again (the height it just set): not measured again.
+    box.style.height = "40px";
+    await resize(300);
+    assert.equal(box.style.height, "40px");
+    // Narrower: the lines wrap more, so it is measured again.
+    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => 480 });
+    await resize(200);
+    assert.equal(box.style.height, "480px");
+  } finally {
+    delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  }
 });
