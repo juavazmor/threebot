@@ -2,10 +2,12 @@
 // one, and the user approves or rejects it.
 //   GET  /api/bots/:slug/handoffs                 this Bot's proposals, newest first
 //   GET  /api/bots/:slug/handoffs/:id             one proposal, with the exact message it would send
-//   POST /api/bots/:slug/handoffs/:id/approve     launch the stored message as a T3 thread
+//   POST /api/bots/:slug/handoffs/:id/approve     launch the stored message as a T3 thread; body {} or,
+//                                                 for a "message" proposal, { "message": "<the user's edit>" }
 //   POST /api/bots/:slug/handoffs/:id/reject
 //   POST /api/bots/:slug/handoffs/:id/fail        the user marks a launch T3 never confirmed as failed
-// There is no route that edits a proposal: what was stored is what is shown and what is launched.
+// The only edit is the user's, of a message, inside Approve: it is stored and sent in one step, so
+// what was stored is what is shown and what is launched.
 import type { IncomingHttpHeaders } from "node:http";
 import type { HandoffProposal, Handoffs } from "./handoff.mts";
 
@@ -13,12 +15,16 @@ export type HandoffRequest = { method?: string; headers: IncomingHttpHeaders };
 
 const LISTED = 30;
 
-export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs, botExists, onDecided = () => {}, send, requireJson, checkOrigin, log = () => {} }: {
+const APPROVE_FIELDS = ["message"];
+
+export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs, botExists, onDecided = () => {}, send, readBody, requireJson, checkOrigin, log = () => {} }: {
   handoffs: Handoffs;
   botExists: (slug: string) => Promise<boolean>;
   /** The card was answered (approved, rejected or marked failed), here or on another device. */
   onDecided?: (proposal: HandoffProposal) => unknown;
   send: (res: Res, status: number, body: unknown, headers?: Record<string, string>) => void;
+  /** The request's JSON body ({} when empty). */
+  readBody: (req: Req) => Promise<unknown>;
   requireJson: (req: Req) => void;
   checkOrigin: (req: Req) => boolean;
   log?: (line: string) => void;
@@ -43,7 +49,16 @@ export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs,
         }
         if (id && !action && method === "GET") return send(res, 200, handoffs.view(await handoffs.get(slug, id)), noStore), true;
         if (id && action && method === "POST") {
-          const proposal = action === "approve" ? await handoffs.approve(slug, id) : action === "fail" ? await handoffs.fail(slug, id) : await handoffs.reject(slug, id);
+          let proposal: HandoffProposal;
+          if (action === "approve") {
+            const body = await readBody(req);
+            if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "The body must be a JSON object." }), true;
+            const extra = Object.keys(body).filter((key) => !APPROVE_FIELDS.includes(key));
+            if (extra.length) return send(res, 400, { error: `Unknown field: ${extra.join(", ")}. Approve takes only message.` }), true;
+            proposal = await handoffs.approve(slug, id, body as { message?: unknown });
+          } else {
+            proposal = action === "fail" ? await handoffs.fail(slug, id) : await handoffs.reject(slug, id);
+          }
           log(`handoff: ${proposal.id} of bot ${slug} ${proposal.status}`);
           await Promise.resolve(onDecided(proposal)).catch(() => {});
           return send(res, 200, handoffs.view(proposal), noStore), true;

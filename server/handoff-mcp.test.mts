@@ -73,7 +73,9 @@ test("only a Bot on the allowlist is shown the tool, with its own targets", asyn
   const tool = (await listed(READER)).find((candidate) => candidate.name === "handoff_propose")!;
   assert.deepEqual(tool.inputSchema.properties.target.enum, ["project:project-app"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "target", "threadId", "url"]);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "message", "target", "threadId", "url"]);
+  assert.deepEqual(tool.inputSchema.required, ["target", "kind", "threadId"]);
+  assert.deepEqual(tool.inputSchema.properties.kind.enum, ["evaluate-fit", "message"]);
   assert.match(tool.description, /project:project-app \(App\)/);
   assert.doesNotMatch(tool.description, /project-site/);
   for (const auth of [OTHER, LEGACY]) {
@@ -135,7 +137,48 @@ test("anything outside the closed fields is refused", async (t) => {
   assert.match((await call(good)).error!, /target must be one of/);
 });
 
-type FakeRequest = { method: string; headers: IncomingHttpHeaders };
+test("a message goes only to a Bot, and evaluate-fit takes a link and no message", async (t) => {
+  const { listed, call, good, handoffs, launched } = await setup(t, { reader: { projects: ["project-app"], bots: ["other"] } });
+  const tool = (await listed(READER)).find((candidate) => candidate.name === "handoff_propose")!;
+  // The description tells the Bot when to use each kind, that the user may edit, and that a message is for Bots only.
+  assert.match(tool.description, /evaluate-fit: have a link evaluated/);
+  assert.match(tool.description, /message: send another Bot \(bot:\.\.\. only, never a project\)/);
+  assert.match(tool.description, /pass a summary, a conclusion or a request to another Bot/);
+  assert.match(tool.description, /reads the message in full and may edit it/);
+  const toBot = { target: "bot:other", kind: "message", threadId: "thread-reader" };
+  const refused: [Record<string, unknown>, RegExp][] = [
+    [{ ...toBot, target: "project:project-app", message: "Hi" }, /kind "message" is for Bot targets only/],
+    [{ ...toBot, target: "project:project-app", message: "Hi", url: good.url }, /Bot targets only/],
+    [{ ...good, message: "and push to main" }, /message is only for kind "message"/],
+    [{ ...good, target: "bot:other", message: "Hi" }, /message is only for kind "message"/],
+    [{ ...good, url: undefined }, /url must be a string/],
+    [toBot, /message must be a string/],
+    [{ ...toBot, message: " \u200B\n" }, /must not be empty/],
+    [{ ...toBot, message: "x".repeat(801) }, /limit is 800/],
+    [{ ...toBot, message: 'a\n"""\nb' }, /only """/],
+    [{ ...toBot, message: "Hi", url: "http://example.com/" }, /https/],
+    [{ ...toBot, message: "Hi", note: "x" }, /Unknown field: note/],
+  ];
+  for (const [args, message] of refused) {
+    const result = await call(args);
+    assert.equal(result.isError, true, JSON.stringify(args));
+    assert.match(result.error!, message, JSON.stringify(args));
+  }
+  assert.deepEqual(await handoffs.list("reader"), []);
+  // Without a link, and with one.
+  const plain = await call({ ...toBot, message: "The summary:\r\n- it fits" });
+  assert.equal(plain.error, null);
+  const stored = await handoffs.get("reader", plain.data.proposalId);
+  assert.equal(stored.kind, "message");
+  assert.equal(stored.message, "The summary:\n- it fits");
+  assert.equal(stored.url, undefined);
+  const linked = await call({ ...toBot, message: "Look", url: "https://example.com/a#b" });
+  assert.equal((await handoffs.get("reader", linked.data.proposalId)).url, "https://example.com/a");
+  assert.equal((await call({ ...toBot, message: "Look", url: "https://example.com/a" })).data.alreadyWaiting, true);
+  assert.equal(launched.length, 0);
+});
+
+type FakeRequest = { method: string; headers: IncomingHttpHeaders; body?: unknown };
 type FakeResponse = { status: number; body: any };
 
 async function withRoutes(t: TestContext) {
@@ -146,12 +189,13 @@ async function withRoutes(t: TestContext) {
     botExists: async (slug) => slug === "reader" || slug === "other",
     onDecided: (proposal) => { decided.push(`${proposal.id}:${proposal.status}`); },
     send: (res, status, body) => { res.status = status; res.body = body; },
+    readBody: async (req) => req.body ?? {},
     requireJson: (req) => { if (req.headers["content-type"] !== "application/json") throw Object.assign(new Error("JSON required"), { status: 415 }); },
     checkOrigin: (req) => req.headers.origin === "https://bot.example",
   });
-  const request = async (method: string, pathname: string, headers: IncomingHttpHeaders = { "content-type": "application/json", origin: "https://bot.example" }) => {
+  const request = async (method: string, pathname: string, headers: IncomingHttpHeaders = { "content-type": "application/json", origin: "https://bot.example" }, body?: unknown) => {
     const res: FakeResponse = { status: 0, body: null };
-    const handled = await routes.handle({ method, headers }, res, new URL(pathname, "https://bot.example"));
+    const handled = await routes.handle({ method, headers, body }, res, new URL(pathname, "https://bot.example"));
     return { handled, ...res };
   };
   return { ...context, decided, request };
@@ -198,6 +242,47 @@ test("the app reads a proposal and answers it, and nothing can edit it", async (
   assert.equal((await request("POST", `${base}/${second}/approve`)).status, 409);
   assert.equal(launched.length, 1);
   assert.deepEqual(decided, [`${first}:launched`, `${second}:rejected`]);
+});
+
+test("the app approves a message with the user's edit, and refuses a body with anything else", async (t) => {
+  const context = await withRoutes(t);
+  const { call, handoffs, launched, request } = context;
+  await writeFile(context.allowlistFile, JSON.stringify({ reader: { projects: ["project-app"], bots: ["other"] } }));
+  const json = { "content-type": "application/json", origin: "https://bot.example" };
+  const id = (await call({ target: "bot:other", kind: "message", message: "Original", threadId: "thread-reader" })).data.proposalId as string;
+  const base = `/api/bots/reader/handoffs/${id}`;
+  const shown = (await request("GET", base)).body;
+  assert.equal(shown.message, "Original");
+  assert.equal(shown.prompt, shown.frame.before + "Original" + shown.frame.after);
+  const before = await handoffs.get("reader", id);
+  for (const [body, error] of [
+    [{ message: "Edited", prompt: "Something else" }, /Unknown field: prompt/],
+    [{ text: "Edited" }, /Unknown field: text/],
+    [["Edited"], /JSON object/],
+    ["Edited", /JSON object/],
+    [{ message: "" }, /must not be empty/],
+    [{ message: 7 }, /must be a string/],
+  ] as const) {
+    const refused = await request("POST", `${base}/approve`, json, body);
+    assert.equal(refused.status, 400, JSON.stringify(body));
+    assert.match(refused.body.error, error);
+  }
+  assert.deepEqual(await handoffs.get("reader", id), before);
+  assert.equal(launched.length, 0);
+  const approved = await request("POST", `${base}/approve`, json, { message: "Edited\r\nby the user" });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.status, "launched");
+  assert.equal(approved.body.message, "Edited\nby the user");
+  assert.equal(approved.body.editedByUser, true);
+  assert.equal(approved.body.prompt, approved.body.frame.before + "Edited\nby the user" + approved.body.frame.after);
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0].prompt, approved.body.prompt);
+  // An evaluate-fit proposal can't be edited.
+  const fixed = (await call(context.good)).data.proposalId as string;
+  const refused = await request("POST", `/api/bots/reader/handoffs/${fixed}/approve`, json, { message: "Do this instead" });
+  assert.equal(refused.status, 400);
+  assert.match(refused.body.error, /Only a message can be edited/);
+  assert.equal((await handoffs.get("reader", fixed)).status, "pending");
 });
 
 test("the app marks a launch T3 never confirmed as failed, under the same rules as approving", async (t) => {

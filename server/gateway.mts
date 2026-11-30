@@ -1156,7 +1156,9 @@ async function handoffPush(proposal: HandoffProposal, kind: "waiting" | "resolve
   const slug = encodeURIComponent(bot.slug);
   await pushStore.send({
     title: bot.name,
-    body: kind === "waiting" ? `Wants to hand a link to ${handoffTargetType(proposal) === "bot" ? "the Bot " : ""}${handoffTargetLabel(proposal)}` : "Answered",
+    body: kind === "waiting"
+      ? proposal.kind === "message" ? `Wants to send a message to the Bot ${handoffTargetLabel(proposal)}` : `Wants to hand a link to ${handoffTargetType(proposal) === "bot" ? "the Bot " : ""}${handoffTargetLabel(proposal)}`
+      : "Answered",
     tag: `handoff:${bot.slug}:${proposal.id}`,
     url: `/?bot=${slug}&thread=${encodeURIComponent(proposal.threadId)}`,
     bot: bot.slug,
@@ -1228,6 +1230,7 @@ const handoffRoutes = createHandoffRoutes({
   botExists: async (slug) => Boolean(await getBot(slug)),
   onDecided: (proposal) => handoffPush(proposal, "resolved"),
   send,
+  readBody,
   requireJson,
   checkOrigin: (req) => sameOriginRequest(req, originPolicy),
   log: (line) => console.log(line),
