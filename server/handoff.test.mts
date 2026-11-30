@@ -1006,3 +1006,41 @@ test("an edit is refused on an evaluate-fit proposal, which sends a fixed text",
   }
   assert.equal(t3.launched.length, 0);
 });
+
+test("a message proposal stores its frame, and an edit goes between the stored lines even after the template changed", async (t) => {
+  const { handoffs, file, t3, stored } = await setup(t, { allow: WRITER_ONLY });
+  const { proposal } = await proposeMessage(handoffs, "Original text", { url: "https://example.com/tool" });
+  assert.deepEqual(proposal.frame, botMessageFrame({ botSlug: "reader", url: "https://example.com/tool", threadId: "thread-1" }));
+  assert.deepEqual((await stored(proposal.id)).frame, proposal.frame);
+  // As if the template had changed since: the stored frame is what the card shows and what is sent.
+  const oldFrame = { before: "Older opening line:\n\n\"\"\"\n", after: "\n\"\"\"\n\nOlder closing line." };
+  const state = JSON.parse(await readFile(file, "utf8"));
+  Object.assign(state.proposals[0], { frame: oldFrame, prompt: oldFrame.before + "Original text" + oldFrame.after });
+  await writeFile(file, JSON.stringify(state));
+  assert.deepEqual(handoffs.view(await handoffs.get("reader", proposal.id)).frame, oldFrame);
+  const approved = await handoffs.approve("reader", proposal.id, { message: "Edited text" });
+  assert.equal(approved.prompt, oldFrame.before + "Edited text" + oldFrame.after);
+  assert.equal(approved.prompt, approved.frame!.before + approved.message + approved.frame!.after);
+  assert.deepEqual(approved.frame, oldFrame);
+  assert.equal(t3.launched[0].prompt, oldFrame.before + "Edited text" + oldFrame.after);
+});
+
+test("a message proposal stored without a frame gets it from its prompt, and one whose prompt can't be split is invalid at approval", async (t) => {
+  const { handoffs, file, t3, stored } = await setup(t, { allow: WRITER_ONLY });
+  const good = (await proposeMessage(handoffs, "Please look")).proposal;
+  const bad = (await proposeMessage(handoffs, "Twice")).proposal;
+  const state = JSON.parse(await readFile(file, "utf8"));
+  for (const proposal of state.proposals) delete proposal.frame;
+  // The message appears twice in this one's prompt: there is no telling which is the message.
+  state.proposals[1].prompt = "Twice\n" + state.proposals[1].prompt;
+  await writeFile(file, JSON.stringify(state));
+  const expected = botMessageFrame({ botSlug: "reader", threadId: "thread-1" });
+  assert.deepEqual(handoffs.view(await handoffs.get("reader", good.id)).frame, expected);
+  const approved = await handoffs.approve("reader", good.id, { message: "Please look again" });
+  assert.equal(approved.prompt, expected.before + "Please look again" + expected.after);
+  assert.deepEqual((await stored(good.id)).frame, expected);
+  assert.equal(handoffs.view(await handoffs.get("reader", bad.id)).frame, undefined);
+  await assert.rejects(handoffs.approve("reader", bad.id, {}), { status: 409, message: /does not hold the message exactly once/ });
+  assert.equal((await stored(bad.id)).status, "invalid");
+  assert.equal(t3.launched.length, 1);
+});

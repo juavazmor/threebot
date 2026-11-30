@@ -245,12 +245,24 @@ export function botMessageFrame({ botSlug, url, threadId }: { botSlug: string; u
 
 /**
  * The one message a Bot target receives for kind "message": the frame around the message. Only
- * the proposer's slug, the message, the optional link and the proposal's conversation vary. It is
- * rendered when the Bot proposes, and again only when the user edits the message at approval.
+ * the proposer's slug, the message, the optional link and the proposal's conversation vary. The
+ * frame is rendered once, when the Bot proposes, and stored; an edit at approval puts the new
+ * message between the stored lines.
  */
 export function renderBotMessage({ botSlug, message, url, threadId }: { botSlug: string; message: string; url?: string; threadId: string }): string {
   const { before, after } = botMessageFrame({ botSlug, url, threadId });
   return before + message + after;
+}
+
+/**
+ * The frame of a message proposal stored before frames were: the text before and after the
+ * message's one occurrence in its stored prompt; null when the message is not there exactly once.
+ */
+export function frameFromPrompt(prompt: unknown, message: unknown): { before: string; after: string } | null {
+  if (typeof prompt !== "string" || typeof message !== "string" || !message) return null;
+  const at = prompt.indexOf(message);
+  if (at < 0 || prompt.indexOf(message, at + 1) >= 0) return null;
+  return { before: prompt.slice(0, at), after: prompt.slice(at + message.length) };
 }
 
 // ---------- who may hand off where ----------
@@ -372,6 +384,11 @@ export interface HandoffProposal {
   message?: string;
   /** Kind "message": the user changed the message when approving it. */
   editedByUser?: boolean;
+  /**
+   * Kind "message": the gateway's fixed lines, rendered once when the Bot proposed, so that
+   * prompt === frame.before + message + frame.after whatever the template is by approval.
+   */
+  frame?: { before: string; after: string };
   /** The launched thread's title and its first message (for a Bot target, the message), exactly as they will be sent. */
   title: string;
   prompt: string;
@@ -408,14 +425,12 @@ export type HandoffView = Omit<HandoffProposal, "launch" | "targetType"> & {
   launchSettings: typeof HANDOFF_LAUNCH;
   /** The folder the thread runs in (it reads the copy at snapshotPath); null when not configured. */
   evaluatorDir: string | null;
-  /** Kind "message": the gateway's fixed lines, so that prompt === frame.before + message + frame.after. */
-  frame?: { before: string; after: string };
 };
 
+/** A proposal as the app receives it; a message proposal's frame is the stored one. */
 export function handoffView(proposal: HandoffProposal, evaluatorDir: string | null = null): HandoffView {
   const { launch: _launch, ...rest } = proposal;
-  const frame = proposal.kind === "message" ? { frame: botMessageFrame({ botSlug: proposal.botSlug, url: proposal.url, threadId: proposal.threadId }) } : {};
-  return { ...rest, targetType: handoffTargetType(proposal), kindLabel: handoffKindLabel(proposal.kind), launchSettings: HANDOFF_LAUNCH, evaluatorDir, ...frame };
+  return { ...rest, targetType: handoffTargetType(proposal), kindLabel: handoffKindLabel(proposal.kind), launchSettings: HANDOFF_LAUNCH, evaluatorDir };
 }
 
 export const HANDOFF_LIMITS = {
@@ -510,6 +525,12 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     }
     const cutoff = now().getTime() - limits.pendingDays * 86_400_000;
     for (const proposal of state.proposals) {
+      // A message proposal stored before frames were gets its frame from its own prompt, once (it is
+      // kept with the next save); one whose prompt can't be split stays without, and can't be approved.
+      if (proposal.kind === "message" && !proposal.frame) {
+        const frame = frameFromPrompt(proposal.prompt, proposal.message);
+        if (frame) proposal.frame = frame;
+      }
       if (proposal.status === "pending" && Date.parse(proposal.createdAt) < cutoff) {
         proposal.status = "expired";
         proposal.decidedAt = now().toISOString();
@@ -641,6 +662,16 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     }
     if (proposal.status === "launched") return proposal;
     if (!waiting(proposal)) throw failure(`This proposal was already ${proposal.status}.`, 409);
+    if (proposal.kind === "message" && proposal.status === "pending" && !proposal.frame) {
+      const reason = "its stored text does not hold the message exactly once, so Threebot can't tell its own lines from the message";
+      await update(slug, id, (current) => {
+        if (current.status !== "pending") return;
+        current.status = "invalid";
+        current.invalidReason = reason;
+        current.decidedAt = now().toISOString();
+      });
+      throw failure(`This proposal can no longer be approved: ${reason}.`, 409);
+    }
     const entry = await allowance(slug);
     const allowed = type === "bot" ? allows(entry?.bots, proposal.targetBotSlug) : allows(entry?.projects, proposal.projectId);
     if (!allowed) throw failure(`This Bot is no longer allowed to hand off to that ${type === "bot" ? "Bot" : "project"}.`, 403);
@@ -695,8 +726,10 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
       if (!waiting(current)) throw failure(`This proposal was already ${current.status}.`, 409);
       // In the same locked update that marks it launching, so what is sent is exactly what is stored.
       if (edited !== undefined && current.status === "pending" && current.kind === "message" && edited !== current.message) {
+        // Between the lines stored with the proposal, never a frame rendered again from today's template.
+        if (!current.frame) throw failure("This proposal's stored text can't be edited.", 409);
         current.message = edited;
-        current.prompt = renderBotMessage({ botSlug: current.botSlug, message: edited, url: current.url, threadId: current.threadId });
+        current.prompt = current.frame.before + edited + current.frame.after;
         current.editedByUser = true;
       }
       current.status = "launching";
@@ -812,14 +845,16 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
         };
         let proposal: HandoffProposal;
         if (candidate.type === "bot") {
+          // Rendered once and stored: an edit at approval goes between these very lines.
+          const frame = kind === "message" ? botMessageFrame({ botSlug: bot.slug, url, threadId }) : null;
           proposal = {
             ...common,
             targetType: "bot",
             targetBotSlug: candidate.bot.slug,
             targetBotName: candidate.bot.name,
-            ...(kind === "message"
-              ? { message, prompt: renderBotMessage({ botSlug: bot.slug, message: message!, url, threadId }) }
-              : { prompt: renderBotHandoffMessage({ kind, url: url!, botSlug: bot.slug }) }),
+            ...(frame
+              ? { message, frame, prompt: frame.before + message! + frame.after }
+              : { prompt: renderBotHandoffMessage({ kind: "evaluate-fit", url: url!, botSlug: bot.slug }) }),
             launch: { commandId: randomUUID(), messageId: randomUUID() },
           };
         } else {
