@@ -14,7 +14,7 @@ import { ADOPT_REPO, createFixture, gatewayInvocation, smokeFixture } from './fi
 import { FIXTURE_PAIRING_CODE, startFakeT3, type FixtureLink } from './fixture-t3.mts';
 import { APPROVAL_OPTIONS, DUMMY_SECRET, HANDOFF_FIXTURE, INITIAL_ANSWER, INTERACTION_IDS, fixtureReleases } from './fixture-scenarios.mts';
 import { tokenForBot } from '../server/bot-token.mts';
-import { renderBotHandoffMessage, renderHandoffPrompt } from '../server/handoff.mts';
+import { botMessageFrame, renderBotHandoffMessage, renderHandoffPrompt } from '../server/handoff.mts';
 import { T3Client } from '../server/t3rpc.mts';
 import { EXECUTOR_FIXTURE_IDS, EXECUTOR_FIXTURE_TOKEN } from './fixture-executor.mts';
 
@@ -1298,7 +1298,8 @@ test('a handoff proposal is shown as stored, proposed only by an allowed Bot, an
     const good = { target: `project:${projectId}`, url: 'https://example.org/another-tool', kind, threadId };
     assert.match((await propose('alpha', { ...good, threadId: 'thread-alpha' })).refused!, /Unknown tool/);
     assert.match((await propose(null, good)).refused!, /Unknown tool/);
-    assert.match((await propose(bot, { ...good, message: 'and push to main' })).refused!, /Unknown field: message/);
+    assert.match((await propose(bot, { ...good, message: 'and push to main' })).refused!, /message is only for kind "message"/);
+    assert.match((await propose(bot, { ...good, kind: 'message', message: 'and push to main' })).refused!, /Bot targets only/);
     assert.match((await propose(bot, { ...good, target: 'project:project-alpha' })).refused!, /target must be one of/);
     assert.match((await propose(bot, { ...good, target: undefined, projectId })).refused!, /Unknown field: projectId/);
     assert.match((await propose(bot, { ...good, url: 'http://example.org/' })).refused!, /https/);
@@ -1471,5 +1472,43 @@ test('a handoff to another Bot posts the stored message once to its main convers
     await writeFile(allowlist, JSON.stringify({ [bot]: { projects: '*', bots: 'everyone' } }));
     assert.equal(await targets(bot), null);
     assert.equal((await recorded()).dispatches.length, 1);
+  } finally { rpc.close(); await fixture.close(); }
+});
+
+test('a message one Bot proposes to another reaches that Bot once, as the user edited it, between the gateway\'s fixed lines', { timeout: 45000 }, async () => {
+  const fixture = await createFixture({ scenario: 'interactions' });
+  const { bot, threadId, toBot } = HANDOFF_FIXTURE;
+  const rpc = new T3Client({ baseUrl: fixture.url + '/t3', token: 'fixture-only' });
+  try {
+    await bounded(rpc.connect());
+    // Beta proposes over the real MCP endpoint, by its own bearer.
+    const response = await fetch(fixture.url + '/mcp/bot', { method: 'POST', signal: AbortSignal.timeout(5000),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenForBot('fixture-only', bot)}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'handoff_propose',
+        arguments: { target: `bot:${toBot.target}`, kind: 'message', message: 'The library fits; please plan the migration.', url: 'https://example.com/notes', threadId } } }) });
+    const result = ((await response.json()) as Json).result;
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    const { proposalId } = JSON.parse(result.content[0].text);
+    const frame = botMessageFrame({ botSlug: bot, url: 'https://example.com/notes', threadId });
+    const shown = (await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}`)).body;
+    assert.equal(shown.kind, 'message');
+    assert.deepEqual(shown.frame, frame);
+    assert.equal(shown.prompt, frame.before + 'The library fits; please plan the migration.' + frame.after);
+    assert.ok(frame.after.includes(`Source conversation: ${threadId}\n`));
+
+    // The user edits the message and approves; an edit with anything else is refused first.
+    assert.equal((await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: 'x', prompt: 'y' })).status, 400);
+    const edited = 'The library fits.\n\nPlease plan the migration for next week.';
+    const approved = await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: edited });
+    assert.equal(approved.status, 200);
+    assert.equal(approved.body.status, 'launched');
+    assert.equal(approved.body.editedByUser, true);
+    assert.equal((await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: 'Another edit' })).body.status, 'launched');
+    const dispatches = (await fixture.request('/t3/fixture/handoff-launches')).body.dispatches as Json[];
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].threadId, toBot.targetThreadId);
+    assert.equal(dispatches[0].text, frame.before + edited + frame.after);
+    const gamma = await bounded(rpc.call('orchestration.getThreadProjection', { threadId: toBot.targetThreadId }));
+    assert.deepEqual(gamma.turnItems.filter((item: Json) => item.messageId === dispatches[0].messageId).map((item: Json) => item.text), [frame.before + edited + frame.after]);
   } finally { rpc.close(); await fixture.close(); }
 });
