@@ -936,7 +936,7 @@ test("approving with an edit stores the edited message and sends it, exactly onc
   const sentDuringLaunch: HandoffProposal[] = [];
   t3.script.launch = async (sent) => { sentDuringLaunch.push(await stored(sent.id)); t3.threads.add(arrival(sent)); };
   const edit = "Edited\u200B text\r\n\r\n\r\nwith a second paragraph ";
-  const [a, b] = await Promise.all([handoffs.approve("reader", proposal.id, { message: edit }), handoffs.approve("reader", proposal.id, { message: edit })]);
+  const [a, b] = await Promise.all([handoffs.approve("reader", proposal.id, { message: edit, revision: 1 }), handoffs.approve("reader", proposal.id, { message: edit, revision: 1 })]);
   const expected = renderBotMessage({ botSlug: "reader", message: "Edited text\n\nwith a second paragraph", url: "https://example.com/tool", threadId: "thread-1" });
   assert.equal(t3.launched.length, 1);
   assert.equal(t3.launched[0].prompt, expected);
@@ -958,7 +958,7 @@ test("approving with an edit stores the edited message and sends it, exactly onc
 test("approving with the same text as stored sends it unchanged and does not mark it edited", async (t) => {
   const { handoffs, t3, stored } = await setup(t, { allow: WRITER_ONLY });
   const { proposal } = await proposeMessage(handoffs, "Original text");
-  await handoffs.approve("reader", proposal.id, { message: "Original text\n" });
+  await handoffs.approve("reader", proposal.id, { message: "Original text\n", revision: 1 });
   assert.equal(t3.launched[0].prompt, proposal.prompt);
   assert.equal((await stored(proposal.id)).editedByUser, undefined);
 });
@@ -968,7 +968,7 @@ test("an invalid edit is refused and changes nothing", async (t) => {
   const { proposal } = await proposeMessage(handoffs, "Original text");
   const before = await stored(proposal.id);
   for (const bad of ["", "\u200B", "x".repeat(MESSAGE_LIMIT + 1), 'a\n"""\nb', 42, null]) {
-    await assert.rejects(handoffs.approve("reader", proposal.id, { message: bad }), { status: 400 }, JSON.stringify(bad));
+    await assert.rejects(handoffs.approve("reader", proposal.id, { message: bad, revision: 1 }), { status: 400 }, JSON.stringify(bad));
   }
   assert.deepEqual(await stored(proposal.id), before);
   assert.equal(t3.launched.length, 0);
@@ -978,7 +978,7 @@ test("an edit sent with a retry is ignored: the first text is sent again with th
   const { handoffs, t3, stored } = await setup(t, { allow: WRITER_ONLY });
   const { proposal } = await proposeMessage(handoffs, "Original text");
   t3.script.launch = async () => { throw new Error("socket closed 1006"); };
-  await assert.rejects(handoffs.approve("reader", proposal.id, { message: "First edit" }), { status: 504 });
+  await assert.rejects(handoffs.approve("reader", proposal.id, { message: "First edit", revision: 1 }), { status: 504 });
   const first = await stored(proposal.id);
   assert.equal(first.status, "launching");
   assert.equal(first.message, "First edit");
@@ -1018,7 +1018,7 @@ test("a message proposal stores its frame, and an edit goes between the stored l
   Object.assign(state.proposals[0], { frame: oldFrame, prompt: oldFrame.before + "Original text" + oldFrame.after });
   await writeFile(file, JSON.stringify(state));
   assert.deepEqual(handoffs.view(await handoffs.get("reader", proposal.id)).frame, oldFrame);
-  const approved = await handoffs.approve("reader", proposal.id, { message: "Edited text" });
+  const approved = await handoffs.approve("reader", proposal.id, { message: "Edited text", revision: 1 });
   assert.equal(approved.prompt, oldFrame.before + "Edited text" + oldFrame.after);
   assert.equal(approved.prompt, approved.frame!.before + approved.message + approved.frame!.after);
   assert.deepEqual(approved.frame, oldFrame);
@@ -1036,11 +1036,72 @@ test("a message proposal stored without a frame gets it from its prompt, and one
   await writeFile(file, JSON.stringify(state));
   const expected = botMessageFrame({ botSlug: "reader", threadId: "thread-1" });
   assert.deepEqual(handoffs.view(await handoffs.get("reader", good.id)).frame, expected);
-  const approved = await handoffs.approve("reader", good.id, { message: "Please look again" });
+  const approved = await handoffs.approve("reader", good.id, { message: "Please look again", revision: 1 });
   assert.equal(approved.prompt, expected.before + "Please look again" + expected.after);
   assert.deepEqual((await stored(good.id)).frame, expected);
   assert.equal(handoffs.view(await handoffs.get("reader", bad.id)).frame, undefined);
-  await assert.rejects(handoffs.approve("reader", bad.id, {}), { status: 409, message: /does not hold the message exactly once/ });
+  await assert.rejects(handoffs.approve("reader", bad.id, { revision: 1 }), { status: 409, message: /does not hold the message exactly once/ });
   assert.equal((await stored(bad.id)).status, "invalid");
   assert.equal(t3.launched.length, 1);
+});
+
+test("after T3 refuses an edited message, a card still showing the earlier text can't approve: it gets a 409 and nothing is sent", async (t) => {
+  const { handoffs, t3, stored } = await setup(t, { allow: WRITER_ONLY });
+  const { proposal } = await proposeMessage(handoffs, "Original");
+  assert.equal(handoffs.view(proposal).revision, 1);
+  // Device A approves an edit; T3 answers the call with a failure, so it is waiting again, holding the edit.
+  t3.script.launch = async () => { throw Object.assign(new Error("Unknown thread"), { refused: true, sent: true }); };
+  await assert.rejects(handoffs.approve("reader", proposal.id, { message: "Edited", revision: 1 }), { status: 502 });
+  const back = await stored(proposal.id);
+  assert.equal(back.status, "pending");
+  assert.equal(back.message, "Edited");
+  assert.equal(back.revision, 2);
+  t3.script.launch = async (sent) => { t3.threads.add(arrival(sent)); };
+  // Device B still shows "Original", at revision 1: with no edit, or approving the text it shows.
+  for (const edit of [{ revision: 1 }, { message: "Original", revision: 1 }, {}]) {
+    await assert.rejects(handoffs.approve("reader", proposal.id, edit), { status: 409, code: "stale-revision", message: /changed since this card showed it/ }, JSON.stringify(edit));
+  }
+  assert.deepEqual(await stored(proposal.id), back);
+  assert.equal(t3.launched.length, 1);
+  // Read again, at revision 2, it sends the text it now shows.
+  const approved = await handoffs.approve("reader", proposal.id, { revision: 2 });
+  assert.equal(approved.status, "launched");
+  assert.equal(t3.launched.at(-1)!.message, "Edited");
+});
+
+test("two approvals of one message with different edits at once send one text once, and the other caller gets a 409", async (t) => {
+  const { handoffs, t3, stored } = await setup(t, { allow: WRITER_ONLY });
+  const { proposal } = await proposeMessage(handoffs, "Original");
+  let release!: () => void;
+  t3.script.launch = (sent) => new Promise<void>((resolve) => { release = () => { t3.threads.add(arrival(sent)); resolve(); }; });
+  const first = handoffs.approve("reader", proposal.id, { message: "Edit from A", revision: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const second = handoffs.approve("reader", proposal.id, { message: "Edit from B", revision: 1 });
+  // The same request again, and one whose card showed no edit, join it too.
+  const same = handoffs.approve("reader", proposal.id, { message: "Edit from A\n", revision: 1 });
+  const unedited = handoffs.approve("reader", proposal.id, { revision: 1 });
+  release();
+  assert.equal((await first).status, "launched");
+  await assert.rejects(second, { status: 409, code: "stale-revision" });
+  assert.equal((await same).status, "launched");
+  await assert.rejects(unedited, { status: 409, code: "stale-revision" });
+  assert.equal(t3.launched.length, 1);
+  assert.equal(t3.launched[0].message, "Edit from A");
+  assert.equal((await stored(proposal.id)).message, "Edit from A");
+});
+
+test("a joined approval that names another revision than the one in flight gets a 409, and an evaluate-fit proposal needs no revision", async (t) => {
+  const { handoffs, propose, t3 } = await setup(t, { allow: WRITER_ONLY });
+  const { proposal } = await proposeMessage(handoffs, "Original");
+  let release!: () => void;
+  t3.script.launch = (sent) => new Promise<void>((resolve) => { release = () => { t3.threads.add(arrival(sent)); resolve(); }; });
+  const first = handoffs.approve("reader", proposal.id, { revision: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const other = handoffs.approve("reader", proposal.id, { revision: 3 });
+  release();
+  assert.equal((await first).status, "launched");
+  await assert.rejects(other, { status: 409, code: "stale-revision" });
+  t3.script.launch = async (sent) => { t3.threads.add(arrival(sent)); };
+  const fixed = (await propose()).proposal;
+  assert.equal((await handoffs.approve("reader", fixed.id)).status, "launched");
 });

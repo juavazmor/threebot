@@ -3,19 +3,20 @@
 //   GET  /api/bots/:slug/handoffs                 this Bot's proposals, newest first
 //   GET  /api/bots/:slug/handoffs/:id             one proposal, with the exact message it would send
 //   POST /api/bots/:slug/handoffs/:id/approve     launch the stored message as a T3 thread; body {} or,
-//                                                 for a "message" proposal, { "message": "<the user's edit>" }
+//                                                 for a waiting "message" proposal, { "revision": <the
+//                                                 revision the card showed>, "message"?: "<the user's edit>" }
 //   POST /api/bots/:slug/handoffs/:id/reject
 //   POST /api/bots/:slug/handoffs/:id/fail        the user marks a launch T3 never confirmed as failed
 // The only edit is the user's, of a message, inside Approve: it is stored and sent in one step, so
 // what was stored is what is shown and what is launched.
 import type { IncomingHttpHeaders } from "node:http";
-import type { HandoffProposal, Handoffs } from "./handoff.mts";
+import type { HandoffApproval, HandoffProposal, Handoffs } from "./handoff.mts";
 
 export type HandoffRequest = { method?: string; headers: IncomingHttpHeaders };
 
 const LISTED = 30;
 
-const APPROVE_FIELDS = ["message"];
+const APPROVE_FIELDS = ["message", "revision"];
 
 export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs, botExists, onDecided = () => {}, send, readBody, requireJson, checkOrigin, log = () => {} }: {
   handoffs: Handoffs;
@@ -54,8 +55,8 @@ export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs,
             const body = await readBody(req);
             if (!body || typeof body !== "object" || Array.isArray(body)) return send(res, 400, { error: "The body must be a JSON object." }), true;
             const extra = Object.keys(body).filter((key) => !APPROVE_FIELDS.includes(key));
-            if (extra.length) return send(res, 400, { error: `Unknown field: ${extra.join(", ")}. Approve takes only message.` }), true;
-            proposal = await handoffs.approve(slug, id, body as { message?: unknown });
+            if (extra.length) return send(res, 400, { error: `Unknown field: ${extra.join(", ")}. Approve takes only message and revision.` }), true;
+            proposal = await handoffs.approve(slug, id, body as HandoffApproval);
           } else {
             proposal = action === "fail" ? await handoffs.fail(slug, id) : await handoffs.reject(slug, id);
           }
@@ -67,7 +68,9 @@ export function createHandoffRoutes<Req extends HandoffRequest, Res>({ handoffs,
       } catch (error) {
         const status = (error as { status?: number }).status;
         if (!status) throw error;
-        return send(res, status, { error: (error as Error).message }), true;
+        // `code` names an error the app acts on (a card that is behind reads the proposal again).
+        const code = (error as { code?: unknown }).code;
+        return send(res, status, { error: (error as Error).message, ...(typeof code === "string" ? { code } : {}) }), true;
       }
     },
   };

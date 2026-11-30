@@ -1499,7 +1499,8 @@ test('a message one Bot proposes to another reaches that Bot once, as the user e
     // The user edits the message and approves; an edit with anything else is refused first.
     assert.equal((await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: 'x', prompt: 'y' })).status, 400);
     const edited = 'The library fits.\n\nPlease plan the migration for next week.';
-    const approved = await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: edited });
+    assert.equal(shown.revision, 1);
+    const approved = await fixture.request(`/api/bots/${bot}/handoffs/${proposalId}/approve`, 'POST', { message: edited, revision: shown.revision });
     assert.equal(approved.status, 200);
     assert.equal(approved.body.status, 'launched');
     assert.equal(approved.body.editedByUser, true);

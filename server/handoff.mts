@@ -385,6 +385,12 @@ export interface HandoffProposal {
   /** Kind "message": the user changed the message when approving it. */
   editedByUser?: boolean;
   /**
+   * 1 when made, one more with each stored edit; absent on proposals stored before it, which are at
+   * 1. Approving a waiting message names the revision the card showed, so a card that is behind
+   * can't send a text other than the one it shows.
+   */
+  revision?: number;
+  /**
    * Kind "message": the gateway's fixed lines, rendered once when the Bot proposed, so that
    * prompt === frame.before + message + frame.after whatever the template is by approval.
    */
@@ -410,6 +416,11 @@ export interface HandoffProposal {
   /** Why an invalid proposal can no longer be approved. */
   invalidReason?: string;
 }
+const revisionOf = (proposal: Pick<HandoffProposal, "revision">) => proposal.revision ?? 1;
+/** What a card that is behind gets, with `code` so the app knows to read the proposal again. */
+const staleRevision = () => Object.assign(failure("The message changed since this card showed it (it was edited and approved elsewhere). Nothing was sent: check the current text and approve again.", 409), { code: "stale-revision" });
+/** What Approve takes besides the proposal: the user's edit of a message and the revision the card showed. */
+export type HandoffApproval = { message?: unknown; revision?: unknown };
 export const handoffTargetType = (proposal: Pick<HandoffProposal, "targetType">): HandoffTargetType => proposal.targetType ?? "project";
 /** The tool's `target` a proposal was made for. */
 export const handoffTargetKey = (proposal: HandoffProposal) =>
@@ -419,8 +430,9 @@ export const handoffTargetLabel = (proposal: HandoffProposal) =>
   (handoffTargetType(proposal) === "bot" ? proposal.targetBotName : proposal.projectTitle) ?? "";
 
 /** A proposal as the app receives it. */
-export type HandoffView = Omit<HandoffProposal, "launch" | "targetType"> & {
+export type HandoffView = Omit<HandoffProposal, "launch" | "targetType" | "revision"> & {
   targetType: HandoffTargetType;
+  revision: number;
   kindLabel: string;
   launchSettings: typeof HANDOFF_LAUNCH;
   /** The folder the thread runs in (it reads the copy at snapshotPath); null when not configured. */
@@ -430,7 +442,7 @@ export type HandoffView = Omit<HandoffProposal, "launch" | "targetType"> & {
 /** A proposal as the app receives it; a message proposal's frame is the stored one. */
 export function handoffView(proposal: HandoffProposal, evaluatorDir: string | null = null): HandoffView {
   const { launch: _launch, ...rest } = proposal;
-  return { ...rest, targetType: handoffTargetType(proposal), kindLabel: handoffKindLabel(proposal.kind), launchSettings: HANDOFF_LAUNCH, evaluatorDir };
+  return { ...rest, targetType: handoffTargetType(proposal), revision: revisionOf(proposal), kindLabel: handoffKindLabel(proposal.kind), launchSettings: HANDOFF_LAUNCH, evaluatorDir };
 }
 
 export const HANDOFF_LIMITS = {
@@ -505,8 +517,11 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     pending = result.catch(() => {});
     return result;
   }
-  /** Approvals in flight by (slug, id), so a second tap waits for the first instead of launching again. */
-  const inFlight = new Map<string, Promise<HandoffProposal>>();
+  /**
+   * Approvals in flight by (slug, id), with the revision each started from, so a second tap waits
+   * for the first instead of launching again.
+   */
+  const inFlight = new Map<string, { run: Promise<HandoffProposal>; revision: unknown }>();
   /** "Mark as failed" in flight by (slug, id): no approval starts meanwhile, and the reverse. */
   const failing = new Set<string>();
   const key = (slug: string, id: string) => `${slug}\n${id}`;
@@ -642,16 +657,34 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     return invalid ? { invalid } : { invalid: null, sendTo: target!.mainThreadId! };
   }
 
-  async function approveNow(slug: string, id: string, edit?: { message?: unknown }): Promise<HandoffProposal> {
+  /**
+   * A second approval that joined one in flight, once that one settled: it gets the same answer only
+   * when it asked for the same thing (the revision the first started from and, for an edit, the text
+   * that was stored); otherwise its card was behind or held another edit, and it gets a 409.
+   */
+  function joined(result: HandoffProposal, startedFrom: unknown, edit: HandoffApproval): HandoffProposal {
+    const hasMessage = edit.message !== undefined;
+    if (result.kind !== "message") {
+      if (hasMessage) throw failure("Only a message can be edited; this proposal sends a fixed text.", 400);
+      return result;
+    }
+    if (edit.revision !== startedFrom) throw staleRevision();
+    if (hasMessage ? normalizeHandoffMessage(edit.message) !== result.message : edit.revision !== undefined && revisionOf(result) !== edit.revision) throw staleRevision();
+    return result;
+  }
+
+  async function approveNow(slug: string, id: string, edit: HandoffApproval): Promise<HandoffProposal> {
     let proposal = await read(slug, id);
     const type = handoffTargetType(proposal);
     const words = sends(proposal);
     // The user's edit of a message, checked before anything else happens. It applies only to a
-    // proposal still waiting for its first approval: a retry re-sends exactly what was stored.
+    // proposal still waiting for its first approval, which must name the revision the card showed:
+    // a retry re-sends exactly what was stored.
     let edited: string | undefined;
-    if (edit && "message" in edit) {
-      if (proposal.kind !== "message") throw failure("Only a message can be edited; this proposal sends a fixed text.", 400);
-      if (proposal.status === "pending") edited = normalizeHandoffMessage(edit.message);
+    if (edit.message !== undefined && proposal.kind !== "message") throw failure("Only a message can be edited; this proposal sends a fixed text.", 400);
+    if (proposal.kind === "message" && proposal.status === "pending") {
+      if (edit.revision !== revisionOf(proposal)) throw staleRevision();
+      if (edit.message !== undefined) edited = normalizeHandoffMessage(edit.message);
     }
     if (proposal.status === "launching" && launcher) {
       // Asked first: a launch that went through needs nothing more.
@@ -724,13 +757,16 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     // target's thread is fixed by the first send, so a retry repeats the same command to it.
     proposal = await update(slug, id, (current) => {
       if (!waiting(current)) throw failure(`This proposal was already ${current.status}.`, 409);
-      // In the same locked update that marks it launching, so what is sent is exactly what is stored.
+      // In the same locked update that marks it launching, so what is sent is exactly what is stored
+      // and is the text the card showed.
+      if (current.status === "pending" && current.kind === "message" && edit.revision !== revisionOf(current)) throw staleRevision();
       if (edited !== undefined && current.status === "pending" && current.kind === "message" && edited !== current.message) {
         // Between the lines stored with the proposal, never a frame rendered again from today's template.
         if (!current.frame) throw failure("This proposal's stored text can't be edited.", 409);
         current.message = edited;
         current.prompt = current.frame.before + edited + current.frame.after;
         current.editedByUser = true;
+        current.revision = revisionOf(current) + 1;
       }
       current.status = "launching";
       current.launchingAt = now().toISOString();
@@ -840,6 +876,7 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
           kind,
           ...(url === undefined ? {} : { url }),
           title: handoffTitle(kind, url),
+          revision: 1,
           status: "pending" as const,
           createdAt: now().toISOString(),
         };
@@ -940,20 +977,24 @@ export function createHandoffs({ file, allowlistFile, launcher = null, now = () 
     /**
      * Sends the stored proposal and records it. Nothing about the proposal is recomputed, except a
      * message the user edited (`edit.message`) on a "message" proposal waiting for its first
-     * approval, which replaces the stored message and text before anything is sent: the
-     * target is checked again (the allowlist, T3's eligible projects and the stored folder, or the
-     * Bot registry), and the stored title and text go out with the stored ids, so a retry re-sends
-     * the same command.
+     * approval, which replaces the stored message and text before anything is sent. A waiting
+     * message is approved only with the `edit.revision` it has now (409 otherwise, changing
+     * nothing). The target is checked again (the allowlist, T3's eligible projects and the stored
+     * folder, or the Bot registry), and the stored title and text go out with the stored ids, so a
+     * retry re-sends the same command.
      */
-    approve(slug: string, id: string, edit?: { message?: unknown }): Promise<HandoffProposal> {
+    approve(slug: string, id: string, edit: HandoffApproval = {}): Promise<HandoffProposal> {
+      if (edit.revision !== undefined && !(Number.isSafeInteger(edit.revision) && (edit.revision as number) >= 1)) {
+        return Promise.reject(failure("revision must be a whole number from 1 up.", 400));
+      }
       const k = key(slug, id);
       const running = inFlight.get(k);
-      if (running) return running;
+      if (running) return running.run.then((result) => joined(result, running.revision, edit));
       if (failing.has(k)) return Promise.reject(failure("This proposal is being marked as failed.", 409));
       const run = approveNow(slug, id, edit);
-      inFlight.set(k, run);
+      inFlight.set(k, { run, revision: edit.revision });
       void run.catch(() => {}).finally(() => {
-        if (inFlight.get(k) === run) inFlight.delete(k);
+        if (inFlight.get(k)?.run === run) inFlight.delete(k);
         void sweepSnapshots().catch(() => {});
       });
       return run;

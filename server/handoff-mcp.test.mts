@@ -260,8 +260,10 @@ test("the app approves a message with the user's edit, and refuses a body with a
     [{ text: "Edited" }, /Unknown field: text/],
     [["Edited"], /JSON object/],
     ["Edited", /JSON object/],
-    [{ message: "" }, /must not be empty/],
-    [{ message: 7 }, /must be a string/],
+    [{ message: "", revision: 1 }, /must not be empty/],
+    [{ message: 7, revision: 1 }, /must be a string/],
+    [{ message: "Edited", revision: "1" }, /revision must be a whole number/],
+    [{ message: "Edited", revision: 0 }, /revision must be a whole number/],
   ] as const) {
     const refused = await request("POST", `${base}/approve`, json, body);
     assert.equal(refused.status, 400, JSON.stringify(body));
@@ -269,11 +271,21 @@ test("the app approves a message with the user's edit, and refuses a body with a
   }
   assert.deepEqual(await handoffs.get("reader", id), before);
   assert.equal(launched.length, 0);
-  const approved = await request("POST", `${base}/approve`, json, { message: "Edited\r\nby the user" });
+  // Without the revision the card showed, or with another one, it is refused and changes nothing.
+  for (const body of [{ message: "Edited" }, {}, { message: "Edited", revision: 2 }]) {
+    const stale = await request("POST", `${base}/approve`, json, body);
+    assert.equal(stale.status, 409, JSON.stringify(body));
+    assert.equal(stale.body.code, "stale-revision");
+    assert.match(stale.body.error, /The message changed since this card showed it/);
+  }
+  assert.deepEqual(await handoffs.get("reader", id), before);
+  assert.equal(shown.revision, 1);
+  const approved = await request("POST", `${base}/approve`, json, { message: "Edited\r\nby the user", revision: 1 });
   assert.equal(approved.status, 200);
   assert.equal(approved.body.status, "launched");
   assert.equal(approved.body.message, "Edited\nby the user");
   assert.equal(approved.body.editedByUser, true);
+  assert.equal(approved.body.revision, 2);
   assert.equal(approved.body.prompt, approved.body.frame.before + "Edited\nby the user" + approved.body.frame.after);
   assert.equal(launched.length, 1);
   assert.equal(launched[0].prompt, approved.body.prompt);
