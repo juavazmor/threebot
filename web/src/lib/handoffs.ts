@@ -24,9 +24,16 @@ export type HandoffProposal = {
   /** The commit the proposal fixed; the thread reads a read-only copy of it at snapshotPath. */
   commit?: string;
   snapshotPath?: string;
+  /** "evaluate-fit": a link to evaluate; "message": a short message to another Bot, which the user may edit before approving. */
   kind: string;
   kindLabel: string;
-  url: string;
+  /** Absent only on a "message" proposal made without a link. */
+  url?: string;
+  /** Kind "message": the message as stored, and the gateway's fixed lines around it (prompt === before + message + after). */
+  message?: string;
+  frame?: { before: string; after: string };
+  /** Kind "message": the user changed the message when approving it. */
+  editedByUser?: boolean;
   /** The launched thread's title and first message (a Bot target's message), exactly as the gateway will send them. */
   title: string;
   prompt: string;
@@ -47,7 +54,8 @@ const base = (slug: string, id: string) => `/api/bots/${encodeURIComponent(slug)
 
 export const handoffApi = {
   get: (slug: string, id: string) => apiRequest<HandoffProposal>(base(slug, id), { cache: "no-store" }),
-  approve: (slug: string, id: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/approve`, { method: "POST", body: "{}" }),
+  /** `message`: the user's edit of a "message" proposal, sent only when it differs from the stored one. */
+  approve: (slug: string, id: string, message?: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/approve`, { method: "POST", body: JSON.stringify(message === undefined ? {} : { message }) }),
   reject: (slug: string, id: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/reject`, { method: "POST", body: "{}" }),
   /** Only for a launch T3 has not confirmed; the gateway asks T3 first. */
   fail: (slug: string, id: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/fail`, { method: "POST", body: "{}" }),
@@ -107,6 +115,10 @@ export function handoffUrlWarning(url: string): string | null {
   return `Check the link before approving: it ${parts.join(" and ")}, which can carry text the thread will read.`;
 }
 
+/** The gateway's limit for a message to another Bot, counted in code points, as the gateway counts it. */
+export const HANDOFF_MESSAGE_LIMIT = 800;
+export const handoffMessageLength = (text: string) => [...text].length;
+
 /** A Bot target's name as stored, else its slug. */
 export function handoffBotName(proposal: Pick<HandoffProposal, "targetBotName" | "targetBotSlug">): string {
   return proposal.targetBotName || proposal.targetBotSlug || "the other Bot";
@@ -116,9 +128,9 @@ export function handoffBotName(proposal: Pick<HandoffProposal, "targetBotName" |
  * Where a Bot target's message goes and how it is handled, in words. There is no evaluator: the
  * card says plainly that the other Bot reads it in its own chat with its own permissions.
  */
-export function handoffBotRuns(name: string): { runsIn: string; runsAs: string } {
+export function handoffBotRuns(name: string, what: "link" | "message" = "link"): { runsIn: string; runsAs: string } {
   return {
     runsIn: `${name}'s own chat (its main conversation)`,
-    runsAs: `${name} itself, with its own permissions: no isolated evaluator and no read-only copy. Approving is the same as pasting this link into ${name}'s chat yourself`,
+    runsAs: `${name} itself, with its own permissions: no isolated evaluator and no read-only copy. Approving is the same as pasting this ${what} into ${name}'s chat yourself`,
   };
 }

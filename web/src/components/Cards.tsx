@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from "react";
 import { flushSync } from "react-dom";
 import clsx from "clsx";
 import { Check, Clock, ExternalLink, FileText, KeyRound, Lock, Maximize2, Monitor, Pencil, Send, ShieldAlert, Square, Sparkles, X } from "lucide-react";
@@ -13,7 +13,7 @@ import type { Entry } from "../lib/transcript";
 import type { Bot } from "../lib/types";
 import { approvalDecision, approvalOptions, questionAnswers, requestQuestions, requestStatus, secretLink, secretStatus, type ApprovalDecision, type QuestionAnswers } from "../lib/runtimeRequests";
 import { finishQuestionDraft, questionDraft } from "../lib/questionDrafts";
-import { handoffApi, handoffBotName, handoffBotRuns, handoffRunsAs, handoffRunsIn, handoffStatusLabel, handoffUrlWarning, type HandoffProposal } from "../lib/handoffs";
+import { HANDOFF_MESSAGE_LIMIT, handoffApi, handoffBotName, handoffBotRuns, handoffMessageLength, handoffRunsAs, handoffRunsIn, handoffStatusLabel, handoffUrlWarning, type HandoffProposal } from "../lib/handoffs";
 import { withBotPageCsp } from "../lib/botPageCsp";
 import "./RequestCards.css";
 import "./AutomatedCard.css";
@@ -355,8 +355,10 @@ function SecretRequestCard({ entry, threadId }: SecretProps) {
 // ---------- handoff ----------
 // A Bot's proposal to pass a link on: a coding thread for one of the user's projects, or a message
 // in another Bot's chat. Everything shown comes from the gateway's stored proposal, never from the
-// Bot's message: the prompt on the card is the text Approve sends, byte for byte. A proposal made in
-// another conversation is not shown here.
+// Bot's message: the prompt on the card is the text Approve sends, byte for byte. A message to
+// another Bot is the one exception the user controls: while it waits, the message sits in an
+// editable box between the gateway's fixed lines, and Approve sends the edit, which the gateway
+// stores and sends in one step. A proposal made in another conversation is not shown here.
 type HandoffProps = { entry: Extract<Entry, { kind: "handoff" }>; bot: Bot; threadId: string };
 export function HandoffCard(props: HandoffProps) {
   return <HandoffProposalCard key={`${props.bot.slug}:${props.threadId}:${props.entry.proposalId}`} {...props} />;
@@ -372,6 +374,20 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
   const launching = proposal?.status === "launching";
   const open = pending || launching;
   const toBot = proposal?.targetType === "bot";
+  const isMessage = proposal?.kind === "message";
+  /** The user's edit of a message; null until they type, so a refresh never overwrites it. */
+  const [draft, setDraft] = useState<string | null>(null);
+  const text = draft ?? proposal?.message ?? "";
+  const length = handoffMessageLength(text);
+  const textInvalid = isMessage && pending && (!text.trim() || length > HANDOFF_MESSAGE_LIMIT);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  // The box grows with the message: it is never collapsed or clipped.
+  useLayoutEffect(() => {
+    const element = editor.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${element.scrollHeight}px`;
+  }, [text, pending]);
   const targetBot = useApp((state) => toBot && proposal?.targetBotSlug ? state.bots[proposal.targetBotSlug] : undefined);
 
   // Another device may answer the card, and T3 may confirm a launch, so an open one is read again every few seconds.
@@ -388,11 +404,14 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
 
   const act = async (action: "approve" | "reject" | "fail") => {
     if (!open || (action === "reject" && !pending) || (action === "fail" && !launching) || locked.current) return;
+    if (action === "approve" && textInvalid) return;
     locked.current = true;
     setBusy(action);
     setError(null);
     try {
-      setProposal(await handoffApi[action](bot.slug, entry.proposalId));
+      // Only a waiting message's edit is sent; a retry re-sends what the gateway stored.
+      const edit = action === "approve" && isMessage && pending && draft !== null && draft !== proposal?.message ? draft : undefined;
+      setProposal(await (action === "approve" ? handoffApi.approve(bot.slug, entry.proposalId, edit) : handoffApi[action](bot.slug, entry.proposalId)));
     } catch (cause) {
       // The gateway's own words (a refused launch, an answer given elsewhere), never a raw transport error.
       setError((cause as { status?: number }).status ? (cause as Error).message : "Couldn't reach Threebot. Try again.");
@@ -403,7 +422,7 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
     }
   };
 
-  const cardTitle = toBot ? "Hand off to a Bot" : "Hand off to a project";
+  const cardTitle = isMessage ? "Message to a Bot" : toBot ? "Hand off to a Bot" : "Hand off to a project";
   if (missing || (proposal && proposal.threadId !== threadId)) {
     return <CardShell><CardHeader icon={<Send size={14} />} title={cardTitle} status="Unavailable" />
       <div className="rounded-[13px] bg-card-inner px-3.5 py-3 text-[13px] text-muted">This proposal is no longer kept.</div></CardShell>;
@@ -411,14 +430,15 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
   if (!proposal) {
     return <CardShell><CardHeader icon={<Send size={14} />} title="Hand off" status={<Spinner />} /></CardShell>;
   }
-  const urlWarning = handoffUrlWarning(proposal.url);
+  const urlWarning = proposal.url ? handoffUrlWarning(proposal.url) : null;
   const botName = handoffBotName(proposal);
-  const botRuns = handoffBotRuns(botName);
+  const botRuns = handoffBotRuns(botName, isMessage ? "message" : "link");
+  const editing = isMessage && pending;
   return (
     <CardShell>
       <CardHeader icon={<Send size={14} />} title={cardTitle} status={handoffStatusLabel(proposal.status)} />
       <div className="rounded-[13px] bg-card-inner px-3.5 py-3">
-        <div className="text-[14px]">{toBot ? `${proposal.botName} proposes a message to another Bot: ${proposal.kindLabel}` : `${proposal.botName} proposes a new thread: ${proposal.kindLabel}`}</div>
+        <div className="text-[14px]">{isMessage ? `${proposal.botName} proposes a message to another Bot` : toBot ? `${proposal.botName} proposes a message to another Bot: ${proposal.kindLabel}` : `${proposal.botName} proposes a new thread: ${proposal.kindLabel}`}</div>
         <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[13px]">
           {toBot ? <>
             <dt className="handoff-target-label text-muted">Bot</dt>
@@ -427,16 +447,37 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
             <dt className="handoff-target-label text-muted">Project</dt>
             <dd><span>{proposal.projectTitle}</span> <span className="break-all text-muted">{proposal.projectPath}</span></dd>
           </>}
-          <dt className="text-muted">Link</dt>
-          <dd><a className="break-all underline underline-offset-2" href={proposal.url} target="_blank" rel="noopener noreferrer">{proposal.url}</a></dd>
+          {proposal.url && <>
+            <dt className="text-muted">Link</dt>
+            <dd><a className="break-all underline underline-offset-2" href={proposal.url} target="_blank" rel="noopener noreferrer">{proposal.url}</a></dd>
+          </>}
           <dt className="text-muted">Runs in</dt>
           <dd className="break-all">{toBot ? botRuns.runsIn : handoffRunsIn(proposal)}</dd>
           <dt className="text-muted">Runs as</dt>
           <dd>{toBot ? botRuns.runsAs : handoffRunsAs(proposal.launchSettings)}</dd>
         </dl>
         {urlWarning && <div className="handoff-url-warning mt-2 text-[12.5px] text-danger">{urlWarning}</div>}
-        <div className="mt-2.5 text-[12.5px] text-muted">{toBot ? `${botName}'s chat receives exactly this message:` : "The thread starts with exactly this message:"}</div>
-        <pre className="mt-1 rounded-lg bg-active px-3 py-2 font-mono text-[12px] whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.prompt}</pre>
+        {editing ? <>
+          <div className="mt-2.5 text-[12.5px] text-muted">{`${botName}'s chat receives exactly this, with the message as you leave it. Only the message can be edited; Threebot writes the lines around it.`}</div>
+          <div className="handoff-message-editor mt-1 rounded-lg bg-active px-3 py-2 font-mono text-[12px]">
+            {proposal.frame && <pre className="handoff-frame-before text-muted whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.frame.before}</pre>}
+            <textarea
+              ref={editor}
+              aria-label={`Message to ${botName}`}
+              className="handoff-message block w-full resize-none overflow-hidden rounded-md bg-card px-2 py-1.5 font-mono text-[12px] whitespace-pre-wrap outline-none"
+              rows={Math.max(3, text.split("\n").length)}
+              value={text}
+              disabled={busy !== null}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+            {proposal.frame && <pre className="handoff-frame-after text-muted whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.frame.after}</pre>}
+          </div>
+          <div className={clsx("handoff-message-count mt-1 text-[12px]", length > HANDOFF_MESSAGE_LIMIT ? "text-danger" : "text-muted")}>{length} / {HANDOFF_MESSAGE_LIMIT}</div>
+        </> : <>
+          <div className="mt-2.5 text-[12.5px] text-muted">{toBot ? `${botName}'s chat receives exactly this message:` : "The thread starts with exactly this message:"}</div>
+          <pre className="mt-1 rounded-lg bg-active px-3 py-2 font-mono text-[12px] whitespace-pre-wrap" style={{ overflowWrap: "anywhere" }}>{proposal.prompt}</pre>
+          {isMessage && proposal.editedByUser && <div className="handoff-edited mt-1 text-[12px] text-muted">Message edited by you.</div>}
+        </>}
         {pending && proposal.lastError && !error && <div className="mt-2 text-[12.5px] text-danger">{toBot ? "The last try was not sent" : "The last try did not start"}: {proposal.lastError}</div>}
         {launching && <div className="mt-2 text-[12.5px] text-muted">{toBot
           ? `Approved, and T3 has not confirmed the message yet: it may already be in ${botName}'s chat. Threebot keeps checking T3; it can't be rejected meanwhile. If it never arrives, mark it as failed; the message from this approval may still show up afterwards.`
@@ -448,7 +489,7 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
       </div>
       {pending && (
         <div className="flex flex-wrap gap-2 px-1.5 pt-2 pb-1">
-          <Pill onClick={() => act("approve")} disabled={busy !== null}>{busy === "approve" ? "Starting…" : "Approve"}</Pill>
+          <Pill onClick={() => act("approve")} disabled={busy !== null || textInvalid}>{busy === "approve" ? "Starting…" : "Approve"}</Pill>
           <div className="ml-auto"><Pill variant="ghost" onClick={() => act("reject")} disabled={busy !== null}>Reject</Pill></div>
         </div>
       )}
