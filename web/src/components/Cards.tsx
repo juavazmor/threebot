@@ -13,7 +13,7 @@ import type { Entry } from "../lib/transcript";
 import type { Bot } from "../lib/types";
 import { approvalDecision, approvalOptions, questionAnswers, requestQuestions, requestStatus, secretLink, secretStatus, type ApprovalDecision, type QuestionAnswers } from "../lib/runtimeRequests";
 import { finishQuestionDraft, questionDraft } from "../lib/questionDrafts";
-import { HANDOFF_MESSAGE_LIMIT, handoffApi, handoffBotName, handoffBotRuns, handoffMessageLength, handoffRunsAs, handoffRunsIn, handoffStatusLabel, handoffUrlWarning, type HandoffProposal } from "../lib/handoffs";
+import { HANDOFF_MESSAGE_LIMIT, STALE_REVISION, handoffApi, handoffBotName, handoffBotRuns, handoffMessageLength, handoffRunsAs, handoffRunsIn, handoffStatusLabel, handoffUrlWarning, type HandoffProposal } from "../lib/handoffs";
 import { cleanHandoffMessage, handoffMessageProblem } from "../lib/handoffMessage";
 import { withBotPageCsp } from "../lib/botPageCsp";
 import "./RequestCards.css";
@@ -423,12 +423,17 @@ function HandoffProposalCard({ entry, bot, threadId }: HandoffProps) {
     setBusy(action);
     setError(null);
     try {
-      // Only a waiting message's edit is sent; a retry re-sends what the gateway stored.
-      const edit = action === "approve" && isMessage && pending && cleaned !== proposal?.message ? cleaned : undefined;
-      setProposal(await (action === "approve" ? handoffApi.approve(bot.slug, entry.proposalId, edit) : handoffApi[action](bot.slug, entry.proposalId)));
+      // A waiting message names the revision this card shows, and carries the edit when there is one;
+      // a retry re-sends what the gateway stored.
+      const body = action === "approve" && isMessage && pending && proposal
+        ? { revision: proposal.revision, ...(cleaned !== proposal.message ? { message: cleaned } : {}) }
+        : {};
+      setProposal(await (action === "approve" ? handoffApi.approve(bot.slug, entry.proposalId, body) : handoffApi[action](bot.slug, entry.proposalId)));
     } catch (cause) {
       // The gateway's own words (a refused launch, an answer given elsewhere), never a raw transport error.
       setError((cause as { status?: number }).status ? (cause as Error).message : "Couldn't reach Threebot. Try again.");
+      // The message changed elsewhere since this card read it: the box shows the current text again.
+      if ((cause as { code?: unknown }).code === STALE_REVISION) setDraft(null);
       void handoffApi.get(bot.slug, entry.proposalId).then(setProposal, () => {});
     } finally {
       locked.current = false;

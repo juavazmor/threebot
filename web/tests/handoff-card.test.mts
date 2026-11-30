@@ -49,7 +49,7 @@ const storedForBot = (extra = {}) => {
 const label = () => host.querySelector(".handoff-target-label")?.textContent;
 const stored = (extra = {}) => ({
   id: ID, botSlug: "reader", botName: "Reader", threadId: "thread-1", targetType: "project", projectId: "project-app", projectTitle: "App", projectPath: "/work/app",
-  kind: "evaluate-fit", kindLabel: "Evaluate fit", url: "https://example.com/tool", title: "Evaluate fit: example.com",
+  kind: "evaluate-fit", kindLabel: "Evaluate fit", url: "https://example.com/tool", title: "Evaluate fit: example.com", revision: 1,
   prompt: "Handoff from Reader.\n\nLink: https://example.com/tool\n\nRules:\n- Investigate only.", status: "pending", createdAt: "2026-11-26T10:00:00.000Z",
   launchSettings: { runtimeMode: "approval-required", interactionMode: "plan", workspaceStrategy: { type: "root" } },
   evaluatorDir: "/home/user/.threebot/evaluator", commit: "0123456789abcdef0123456789abcdef01234567",
@@ -368,25 +368,25 @@ test("Approve posts the edited message, and the card then shows the sent text re
   answer = () => ({ status: 200, body: storedMessage("Edited by me", { status: "launched", launchedThreadId: "thread-writer", sentToThreadId: "thread-writer", editedByUser: true }) });
   await click(button("Approve"));
   assert.deepEqual(requests.filter((request) => request.method === "POST"), [{ path: `/api/bots/reader/handoffs/${ID}/approve`, method: "POST" }]);
-  assert.deepEqual(posted, [{ message: "Edited by me" }]);
+  assert.deepEqual(posted, [{ revision: 1, message: "Edited by me" }]);
   assert.equal(textarea(), null);
   assert.equal(host.querySelector("pre").textContent, FRAME.before + "Edited by me" + FRAME.after);
   assert.match(host.querySelector(".handoff-edited").textContent, /edited by you/);
   assert.match(host.textContent, /Sent to Writer's chat\./);
 });
 
-test("Approve without an edit posts no message, and a launching message is shown read-only", async () => {
+test("Approve without an edit posts only the revision, and a launching message is shown read-only", async () => {
   answer = () => ({ status: 200, body: storedMessage("Original") });
   await render();
   answer = () => ({ status: 200, body: storedMessage("Original", { status: "launching", launchingAt: "2026-11-26T10:01:00.000Z", sentToThreadId: "thread-writer" }) });
   await click(button("Approve"));
-  assert.deepEqual(posted, [{}]);
+  assert.deepEqual(posted, [{ revision: 1 }]);
   assert.equal(textarea(), null);
   assert.equal(host.querySelector("pre").textContent, FRAME.before + "Original" + FRAME.after);
   assert.equal(host.querySelector(".handoff-edited"), null);
   // A retry sends no edit either.
   await click(button("Retry approve"));
-  assert.deepEqual(posted, [{}, {}]);
+  assert.deepEqual(posted, [{ revision: 1 }, {}]);
 });
 
 test("the gateway's refusal of an edit is shown on the card, which keeps the edit", async () => {
@@ -452,4 +452,21 @@ test("a message with a link shows the link, and an evaluate-fit card has no edit
   assert.equal(host.querySelector(".handoff-message-count"), null);
   await click(button("Approve"));
   assert.deepEqual(posted, [{}]);
+});
+
+test("Approve sends the revision the card shows, and when the message changed elsewhere the card reads it again, shows the current text and says why", async () => {
+  answer = () => ({ status: 200, body: storedMessage("Original") });
+  await render();
+  await type("My edit");
+  // Meanwhile another device's edit was stored, at revision 2.
+  answer = (path, method) => method === "POST"
+    ? { status: 409, body: { error: "The message changed since this card showed it (it was edited and approved elsewhere). Nothing was sent: check the current text and approve again.", code: "stale-revision" } }
+    : { status: 200, body: storedMessage("Edited elsewhere", { revision: 2, lastError: "Unknown thread" }) };
+  await click(button("Approve"));
+  assert.deepEqual(posted, [{ revision: 1, message: "My edit" }]);
+  assert.match(host.querySelector('[role="alert"]').textContent, /changed since this card showed it/);
+  assert.equal(textarea().value, "Edited elsewhere");
+  answer = () => ({ status: 200, body: storedMessage("Edited elsewhere", { revision: 2, status: "launched", launchedThreadId: "thread-writer", sentToThreadId: "thread-writer" }) });
+  await click(button("Approve"));
+  assert.deepEqual(posted[1], { revision: 2 });
 });

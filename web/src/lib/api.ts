@@ -27,7 +27,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers: init.body ? { "content-type": "application/json", ...(init.headers ?? {}) } : init.headers,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), { status: res.status });
+  // `code`: an error the app acts on, when the gateway names one.
+  if (!res.ok) throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), { status: res.status, ...(typeof body.code === "string" ? { code: body.code } : {}) });
   return body as T;
 }
 

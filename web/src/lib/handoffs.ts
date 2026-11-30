@@ -35,6 +35,8 @@ export type HandoffProposal = {
   frame?: { before: string; after: string };
   /** Kind "message": the user changed the message when approving it. */
   editedByUser?: boolean;
+  /** 1 when made, one more with each edit the gateway stored; Approve on a waiting message names the one the card shows. */
+  revision: number;
   /** The launched thread's title and first message (a Bot target's message), exactly as the gateway will send them. */
   title: string;
   prompt: string;
@@ -55,12 +57,19 @@ const base = (slug: string, id: string) => `/api/bots/${encodeURIComponent(slug)
 
 export const handoffApi = {
   get: (slug: string, id: string) => apiRequest<HandoffProposal>(base(slug, id), { cache: "no-store" }),
-  /** `message`: the user's edit of a "message" proposal, sent only when it differs from the stored one. */
-  approve: (slug: string, id: string, message?: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/approve`, { method: "POST", body: JSON.stringify(message === undefined ? {} : { message }) }),
+  /**
+   * A waiting "message" proposal is approved with the `revision` the card shows, and `message` (the
+   * user's edit, already normalized) only when it differs from the stored one; anything else with {}.
+   * A card that is behind gets a 409 with code STALE_REVISION.
+   */
+  approve: (slug: string, id: string, body: { message?: string; revision?: number } = {}) => apiRequest<HandoffProposal>(`${base(slug, id)}/approve`, { method: "POST", body: JSON.stringify(body) }),
   reject: (slug: string, id: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/reject`, { method: "POST", body: "{}" }),
   /** Only for a launch T3 has not confirmed; the gateway asks T3 first. */
   fail: (slug: string, id: string) => apiRequest<HandoffProposal>(`${base(slug, id)}/fail`, { method: "POST", body: "{}" }),
 };
+
+/** The gateway's code for an Approve whose card showed a message that has changed since. */
+export const STALE_REVISION = "stale-revision";
 
 /** The Bots' own MCP server's tool, as Claude and Codex name it; a same-named tool elsewhere is not it. */
 export const HANDOFF_TOOL_NAMES = ["mcp__bot__handoff_propose", "bot.handoff_propose"];
